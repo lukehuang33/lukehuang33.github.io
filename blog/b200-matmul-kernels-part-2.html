@@ -1,0 +1,421 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="description" content="A continuation of Luke D. Huang's technical walkthrough on writing high-performance matrix-multiplication kernels for NVIDIA B200 GPUs.">
+    <meta property="og:title" content="Steps for Writing a Speed-of-Light GEMM Kernel: Part 2">
+    <meta property="og:description" content="Continuing the CuTeDSL kernel series with STMatrix, multicast, two-SM MMA, and pipelining.">
+    <meta property="og:type" content="article">
+    <title>Steps for Writing a Speed-of-Light GEMM Kernel: Part 2 · Luke D. Huang</title>
+    <link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="../styles.css?v=4">
+    <link rel="stylesheet" href="blog.css?v=7">
+    <script defer src="https://cdn.jsdelivr.net/npm/mathjax@4/tex-mml-chtml.js"></script>
+  </head>
+  <body>
+    <nav class="article-nav" aria-label="Article navigation">
+      <a href="../index.html">← Luke D. Huang</a>
+      <a href="../index.html#projects">Projects</a>
+    </nav>
+
+    <main class="article-page">
+      <header class="article-header">
+        <p class="article-kicker">December 2026</p>
+        <h1>Steps for Writing a Speed-of-Light GEMM Kernel: Part 2</h1>
+        <p class="article-deck">
+          Part 2 of the CuTeDSL kernel series, continuing from shared-memory swizzling to STMatrix, multicast and two-SM MMA, and pipelining.
+        </p>
+        <p class="article-byline">Luke D. Huang</p>
+      </header>
+
+      <details class="toc" open>
+        <summary>Table of contents</summary>
+        <nav aria-label="Table of contents">
+          <a href="#overview">1. Overview</a>
+          <a href="#kernel_4_stmatrix">2. Kernel 4: STMatrix</a>
+          <a href="#kernel_5_multicast_2smmma">3. Kernel 5: Multicast and Two-SM MMA</a>
+          <a href="#kernel_6_2sm_pipelining">4. Kernel 6: Two-SM Pipelining</a>
+          <a href="#writeout%20buffer">5. Kernel 7: Pipelining the Write Out</a>
+          <a href="#acknowledgments">6. Acknowledgements</a>
+        </nav>
+      </details>
+
+      <article class="article-content">
+        <section id="overview">
+          <h2>Overview</h2>
+
+          <p>
+            <a href="b200-matmul-kernels.html">Part 1</a> introduced the GPU programming model and progressed from a naive GEMM to tensor-core tiling, TMA data movement, TMEM accumulation, and shared-memory swizzling. This part continues with Kernels 4 through 7.
+          </p>
+        </section>
+
+        <section id="kernel_4_stmatrix">
+          <h2>Kernel 4: STMatrix and TMA Store</h2>
+
+          <p>
+            The code for this kernel can be found <a href="https://github.com/lukehuang33/gemm_kernel_implementation/blob/main/kernel_4_stmatrix.py">here</a>.
+          </p>
+
+          <p>
+            Recall that in Kernels 2 and 3 in Part 1, each thread wrote its <code>bf16</code> outputs to global memory in adjacent pairs.
+            With CuTeDSL's vectorized lowering, each pair is packed into 4 bytes and emitted as one PTX <code>st.global</code> instruction.
+            However, Blackwell supports up to 32 bytes in a single store instruction, <code>st.global.v8.b32</code>, meaning that we are losing performance due these unnecessary instructions.
+            To utilize this instructions, we could use TMA to store our output back into global memory.
+          </p>
+
+          <p>
+            In this epilogue, TMA can read the output only from shared memory, not directly from each thread's registers.
+            Kernel 4 therefore uses <code>stmatrix</code>, a warp-level matrix store, for the register to shared memory step.
+            The size of <code>stmatrix</code> is 8 bytes by 16 bytes, so the outputs of each thread in a warp could all be aggregated in one matrix (note that we first convert from <code>fp32</code> to <code>bf16</code>).
+            We also must use the same <code>128B</code> swizzle pattern as in kernel 3 since we are dealing with bank conflicts in shared memory.
+            After the outputs of each warp are loaded into shared memory and synchronized, we could move on to the TMA store.
+          </p>
+
+          <p>
+            The TMA store works exactly like a TMA load but in reverse.
+            However, there are some important differences, mainly with the synchronization.
+            In the TMA load introduced the previous part, the main issue we had to guard against was the MMA threads consuming stale data.
+            In contrast, in the TMA store, we must guard against threads overwriting our data in shared memory.
+            So, we use <code>producer_acquire()</code>, which lowers to <code>cp.async.bulk.wait_group.read N</code>, to wait until the TMA engine has finished reading the shared-memory buffer we are about to reuse. A subsequent CTA synchronization lets all threads safely begin overwriting that buffer.
+          </p>
+
+          <figure class="article-figure">
+            <img
+              src="../assets/tma-load-store-sync.svg?v=1"
+              width="1200"
+              height="690"
+              loading="lazy"
+              alt="TMA loads use an mbarrier wait before MMA reads shared A and B. TMA stores publish shared C with a proxy fence and CTA synchronization, then use a bulk-group read wait and CTA synchronization before threads reuse the same shared-memory buffer."
+            >
+            <figcaption>
+              Figure 1. TMA load and TMA store barrier purposes.
+            </figcaption>
+          </figure>
+
+          <p>
+            The performance of this kernel is 273 TFLOPs, which is slightly slower than kernel 3 at 285 TFLOPs. 
+            This is because the gain in performance due to the decrease in global store operations is offset by the increase in synchronization from the TMA store.
+            However, the additional asynchrony of TMA store allows us to pipeline work for different tiles, which is exploited in future kernels.
+          </p>
+
+          <figure class="article-figure">
+            <img
+              src="../assets/b200-matmul-kernel-progress-4.svg?v=1"
+              width="1200"
+              height="700"
+              loading="lazy"
+              alt="A linear performance chart showing Kernel 1 at 4 TFLOP/s, Kernel 2 at 155 TFLOP/s, Kernel 3 at 285 TFLOP/s, and Kernel 4 with STMatrix and TMA store at 273 TFLOP/s, with cuBLAS at 1763 TFLOP/s and the B200 theoretical peak at 2250 TFLOP/s."
+            >
+            <figcaption>
+              Figure 2. Kernel 4 reaches 273 TFLOP/s, slightly below Kernel 3's 285 TFLOP/s.
+            </figcaption>
+          </figure>
+        </section>
+
+        <section id="kernel_5_multicast_2smmma">
+          <h2>Kernel 5: Multicast and Two-SM MMA</h2>
+
+          <p>
+            The code for this kernel can be found <a href="https://github.com/lukehuang33/gemm_kernel_implementation/blob/main/kernel_5_multicast_2smmma.py">here</a>.
+          </p>
+
+          <p>
+            SMs can be grouped together and CTAs shared by a SM group can access each others' shared memory. 
+            As a result, we could have multiple SMs working together on a single tile, which opens up possibilities for optimizations.
+            The first one of these optimizations is called multicasting.
+          </p>
+
+          <p>
+            Naively, to calculate a 256 by 256 matmul, we would need 4 loads of both the A and B matrices to complete the operation, since we could only load half of each matrix at once. 
+            However, the data needed for each 128 by 128 tile, as seen below, overlaps quite heavily among the tiles. 
+            Tiles in the same output row reuse the same chunk of A, and tiles in the same output column reuse the same chunk of B.
+          </p>
+
+          <figure class="article-figure">
+            <img
+              src="../assets/matmul-four-tile-input-reuse.svg?v=2"
+              width="1200"
+              height="1100"
+              loading="lazy"
+              alt="Four separate 128 by 128 output tiles of a 256 by 256 matrix product. Each uses a full-width 128-row half of A and a full-height 128-column half of B. Horizontally adjacent output tiles reuse A, and vertically adjacent tiles reuse B, so each input half is loaded twice in the naive approach."
+            >
+            <figcaption>
+              Figure 3. Each 128 × 128 output tile needs 128 full rows of A and 128 full columns of B.
+          </figure>
+
+          <p>
+            With multicasting, CTAs across 2 SMs in the same group could cooperate on a single MMA operation using <b>distributed shared memory</b>.
+            Distributed shared memory was introduced in the Hopper generation, and it allows 2 CTAs to access each others' shared memory. 
+            So, we could store the entirety of the A and B submatrices in this distributed shared memory, eliminating the need for duplicate loads.
+            The load could be done as follows: Each CTA loads half the tile from its own section, and is shared the other half by the other CTA.
+          </p>
+
+          <figure class="article-figure">
+            <img
+              src="../assets/two-sm-input-sharing.svg?v=4"
+              width="1200"
+              height="1160"
+              loading="lazy"
+              alt="Two CTAs on two SMs each load a different half of A and B into their shared-memory portions. Together, these operands supply all four quadrants of a 256 by 256 output tile."
+            >
+            <figcaption>
+              Figure 4. Full 256 × 256 inputs, with B shown in its stored transposed orientation. CTA 0 loads the top halves and CTA 1 the bottom halves; the B row halves correspond to columns of mathematical B. Together, the two shared-memory portions supply all four output tiles.
+            </figcaption>
+          </figure>
+
+          <p>
+            Now how is this implemented in CuTeDSL? 
+          </p>
+
+          <pre><code>tiled_mma = sm100_utils.make_trivial_tiled_mma(
+    io_dtype, tcgen05.OperandMajorMode.K, tcgen05.OperandMajorMode.K,
+    acc_dtype, tcgen05.CtaGroup.TWO, mma_tiler_mnk[:2],
+)
+
+<span class="code-comment"># Select cluster-aware TMA copy operations for A and B.</span>
+a_copy_op = sm100_utils.cluster_shape_to_tma_atom_A(
+    CLUSTER_SHAPE_MN, tiled_mma.thr_id)
+b_copy_op = sm100_utils.cluster_shape_to_tma_atom_B(
+    CLUSTER_SHAPE_MN, tiled_mma.thr_id)
+
+<span class="code-comment"># Derive the accumulator layout from the MMA and allocate TMEM.</span>
+acc_shape = tiled_mma.partition_shape_C(mma_tiler_mnk[:2])
+tCtAcc = tiled_mma.make_fragment_C(acc_shape)
+tmem.allocate(utils.get_num_tmem_alloc_cols(tCtAcc))</code></pre>
+
+          <p>
+            We can pass in the parameter <code>CtaGroup.TWO</code> to make the tensor core MMA have two CTAs cooperate on one MMA tile. 
+            These operations are then passed to <code>make_tiled_tma_atom_A</code> and <code>make_tiled_tma_atom_B</code>, which describe the copy atom for both input matrices.
+            These multicast operations are selected via <code>CLUSTER_SHAPE_MN</code>, so that we perform multicast operations when additional CTA pairs along N reuse A, or along M reuse B.
+            Finally, because we changed the MMA configuration, we must also modify our tensor memory layout. 
+            So, we pass in the new shared memory shape, describe how elements in the accumulator map to their according places in TMEM, and allocate them the according shape in TMEM.
+          </p>
+
+          <p>
+            Using Two-SM allows us to reach 440 TFLOPs, about 1.5x the performance of the previous kernel. 
+            This is primary due to the fact that we can now perform around half as many load and store operations as before. 
+
+          </p>
+
+          <figure class="article-figure">
+            <img
+              src="../assets/b200-matmul-kernel-progress-5.svg?v=1"
+              width="1200"
+              height="700"
+              loading="lazy"
+              alt="A linear performance chart showing Kernels 1 through 5 at 4, 155, 285, 273, and 440 TFLOP/s respectively, with cuBLAS at 1763 TFLOP/s and the B200 theoretical peak at 2250 TFLOP/s."
+            >
+            <figcaption>
+              Figure 5. Kernel 5 reaches 440 TFLOP/s, up from Kernel 4's 273 TFLOP/s, shown on the same linear scale as cuBLAS and the B200 theoretical peak.
+            </figcaption>
+          </figure>
+
+        </section>
+
+        <section id="kernel_6_2sm_pipelining">
+          <h2>Kernel 6: Two-SM Pipelining</h2>
+
+          <p>
+            The code for this kernel can be found <a href="https://github.com/lukehuang33/gemm_kernel_implementation/blob/main/kernel_6_2sm_pipelining.py">here</a>.
+          </p>
+
+          <p>
+            Note that in previous kernels, we essentially do a TMA load followed by a MMA operation for each tile before storing it back to global memory.
+            This is because consuming the data in the MMA requires the data to be loaded via the TMA first.
+            As a result, these 2 operations are done sequentially, so each SM is approximately idle half the time.
+            The solution to this is to introduce pipelining.
+          </p>
+
+          <p>
+            To pipeline an operation in general, we split it into multiple steps, or stages, and at each time frame, we advance the data we are operating on by 1 stage for each piece of data in the pipeline.
+            Since each stage takes less time than the operation as a whole, and we finish the operation for 1 piece of data per time frame, our throughput could increase by several times.
+            For our purposes, we use a 2-stage pipeline where we perform the TMA load in the first stage and the MMA in the next stage.
+            This way, we can work on multiple tiles at the same time instead of waiting for loads and MMAs, and we have less time in which our SM's are idle.
+
+          </p>
+          <figure class="article-figure">
+            <img
+              src="../assets/tma-mma-pipelining.svg?v=5"
+              width="1200"
+              height="650"
+              loading="lazy"
+              alt="Kernel 5 alternates TMA loads and MMA. Kernel 6 overlaps loading the next K tile with computing the current tile, using separate warps and different shared-memory buffers."
+            >
+            <figcaption>
+              Figure 6. Kernel 5 loads and computes each tile in sequence. Kernel 6 loads the next tile while computing the current one.
+            </figcaption>
+          </figure>
+
+          <p>
+            The pipeline is implemented using a 6 stage circular buffer for each TMA and MMA. 
+            We allow TMA and MMA to both iterate through the buffers in parallel, and it allows TMA to temporarily move past a few stages in front of MMA if it is faster.
+            Note that the number 6 is chosen because that is the largest buffer size in which we could fit the entirety into shared memory.
+          </p>
+
+          <figure class="article-figure">
+            <img
+              src="../assets/tma-mma-circular-buffer.svg?v=5"
+              width="1200"
+              height="850"
+              loading="lazy"
+              alt="Six paired A/B buffers arranged in a circle. MMA consumes stage 1 while TMA fills stage 2. Both advance clockwise and wrap from stage 5 to stage 0, waiting for stages to become ready or free."
+            >
+            <figcaption>
+              Figure 7. TMA loads the buffers and MMA reads them. Both wrap around after buffer 5.
+            </figcaption>
+          </figure>
+
+          <p>
+            Due to this implementation, we must introduce <b>warp specialization.</b> 
+            In previous kernels, the same warp was used to initiate both TMAs and MMAs.
+            However, with our current asynchronous pattern, we must have certain warps dedicated to doing TMA loads and other warps dedicated to doing MMA operations.
+            In my design, I have one warp used to launch the TMA, one warp used to launch the MMA, and 4 warps working on the epilogue and output. 
+          </p>
+
+          <p>
+            Each stage has two barriers. MMA waits for TMA to finish loading A and B,
+            and TMA waits for MMA to finish reading that stage before reusing it.
+            Here's how the two loops run in parallel.
+          </p>
+
+          <pre><code><span class="code-comment"># Warp 4 in each CTA calls the TMA</span>
+if warp_id == 4:
+    for k in range(num_k_tiles):
+        stage = ab_producer.acquire_and_advance()  <span class="code-comment"># Wait for a free stage</span>
+        tma_load(A[k], stage.A, stage.full_barrier)
+        tma_load(B[k], stage.B, stage.full_barrier)
+        <span class="code-comment"># TMA signals the barrier when all expected bytes arrive.</span>
+
+<span class="code-comment"># Warp 5 in the leader CTA calls the 2SM MMA</span>
+if warp_id == 5 and is_leader_cta:
+    acc = acc_producer.acquire_and_advance()
+    for k in range(num_k_tiles):
+        stage = ab_consumer.wait_and_advance()    <span class="code-comment"># Wait for both CTAs' loads</span>
+        mma_2cta(stage.A, stage.B, acc, accumulate=(k > 0))
+        stage.release()  <span class="code-comment"># Free the stage once MMA finishes reading it</span>
+    acc.commit()         <span class="code-comment"># Signal the epilogue when the result is ready</span></code></pre>
+
+          <p>
+            This kernel reaches a performance of 1469 TFLOPs, a 3.3x improvement over the previous kernel.
+            Incorporating warp specialization increases performance by this significant amount because it eliminated the main bottleneck of kernel 5, which was the general lack of parallelization.
+            First, pipelining of the TMA and MMA provides a maximum theoretical throughput increase of 2x and introduces parallelism between memory loads and computation.
+            Second, we have the 6-stage circular buffer used to temporarily hold pending TMAs when MMAs are occurring.
+            Due to this, a slow MMA no longer impedes the progress of subsequent TMAs, and data from the TMA could temporarily build up in the buffer.
+          </p>
+
+          <figure class="article-figure">
+            <img
+              src="../assets/b200-matmul-kernel-progress-6.svg?v=2"
+              width="1200"
+              height="700"
+              loading="lazy"
+              alt="Kernels 1 through 6 reach 4, 155, 285, 273, 440, and 1469 TFLOP/s respectively. cuBLAS reaches 1763 TFLOP/s and the B200 theoretical peak is 2250 TFLOP/s."
+            >
+            <figcaption>
+              Figure 8. Pipelining brings Kernel 6 to 1469 TFLOP/s, up from 440 TFLOP/s in Kernel 5.
+            </figcaption>
+          </figure>
+
+        </section>
+
+        <section id="writeout buffer">
+          <h2>Kernel 7: Pipelining the Write Out</h2>
+
+          <p>
+            The code for this kernel can be found <a href="https://github.com/lukehuang33/gemm_kernel_implementation/blob/main/kernel_7_writeout_buffer.py">here</a>.
+          </p>
+    
+          <p>
+            Similar to loads, where TMA is used, stores involve an asynchronous TMA store from shared memory to global memory.
+            As a result, we could also pipeline the epilogue.
+          </p>
+
+          <p>
+            Recall that a store back to global memory involves transfers from tensor memory to registers, registers to shared memory, and shared memory to global memory.
+            In previous kernels, these operations are done sequentially.
+          </p>
+
+          <figure class="article-figure">
+            <img
+              src="../assets/kernel6-output.svg?v=2"
+              width="1200"
+              height="510"
+              loading="lazy"
+              alt="Kernel 6 loads FP32 accumulators from tensor memory into registers, converts them to BF16 and uses STMatrix to fill shared memory. Preparation and TMA stores alternate for subtiles C0, C1 and C2."
+            >
+            <figcaption>
+              Figure 9. Kernel 6 waits for TMA to finish reading C0 before reusing the same shared memory buffer for C1.
+            </figcaption>
+          </figure>
+
+          <p>
+            To take advantage of the TMA store, a double buffer is used.
+            When sending output from registers to shared memory, we alternate between using the first and second buffer, and the TMA store could access whatever buffer we are not loading to.
+            This allows for one store to remain pending while other stores are being processed.
+            To implement this, we set the buffer number <code>c_buffer = subtile_idx % EPI_STAGES</code>, where each subtile is <code>128x32</code>.
+            Then, we set up a <code>cp_async_bulk_wait_group</code> to allow for a maximum of one store subtile to be pending at a time.
+            A diagram of this is below:
+          </p>
+
+          <figure class="article-figure">
+            <img
+              src="../assets/kernel7-output.svg?v=2"
+              width="1200"
+              height="360"
+              loading="lazy"
+              alt="Kernel 7 prepares C0 through C4 in buffers 0, 1, 0, 1, 0. Each TMA store starts one step after preparation, overlapping the next subtile until the final store."
+            >
+            <figcaption>
+              Figure 10. While TMA reads C0 from buffer 0, the epilogue warps write C1 to buffer 1.
+            </figcaption>
+          </figure>
+
+          <p>
+            It's also worth noting how the buffer sizes were chosen for both kernel 6 and kernel 7.
+            Each input pipeline stage consumes 2*128*64*2 = 32 KB of data, while each output stage consumes 128*32*2 = 8 KB of data.
+            It's reasonable to wonder why the kernel has a buffer size of 6 for the input, while the output stage has buffer size 2.
+            The reason why we have a larger input buffer than output buffer is that for each output tile, we perform 64 loads (due to crossing the entire K dimension), while we only need 8 stores.
+            Therefore, it is more optimal to allocate shared memory space to the load buffer instead of the store buffer.  
+            Finally, each additional buffer stage provides less marginal performance, since it becomes increasingly less likely that the extra buffer space will be used.  
+            Further work could involve modifying the size of these buffers and seeing how the throughput varies.
+          </p>
+
+          <p>
+            Pipelining the write out only increases the performance by around 3.5% due to the reason outlined above. 
+            Even if we improve the performance of the store significantly, it translates to a relatively small total improvement since only 8 stores are done per tile compared to 64 loads.
+          </p>
+
+          <figure class="article-figure">
+            <img
+              src="../assets/b200-matmul-kernel-progress-7.svg?v=1"
+              width="1200"
+              height="700"
+              loading="lazy"
+              alt="Kernels 1 through 7 reach 4, 155, 285, 273, 440, 1469, and 1520 TFLOP/s respectively. cuBLAS reaches 1763 TFLOP/s and the B200 theoretical peak is 2250 TFLOP/s."
+            >
+            <figcaption>
+              Figure 11. With double buffering of the write out, kernel 7 averaged 1520 TFLOPs, improving upon the 1469 of kernel 6.
+            </figcaption>
+          </figure>
+        </section>
+
+        <p>
+          Part 3 of this blog will be out soon! It will involve taking what we currently have and improving it to near-cuBLAS performance.
+        </p>
+
+        <section id="acknowledgments">
+
+          <h2>
+            Acknowledgements
+          </h2>
+
+          <p>
+            I would like to thank <a href="https://han-guo.info/">Han Guo</a> once again for his help in the making of this blog. 
+            I would also like to thank to thank the team at Modular. The high-level structure of this blog was inspired by their <a href="https://www.modular.com/blog/matrix-multiplication-on-nvidias-blackwell-part-1-introduction">blog</a>.
+          </p>
+        </section>
+      </article>
+    </main>
+  </body>
+</html>
